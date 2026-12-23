@@ -1,11 +1,44 @@
 import json
+import os
+import subprocess
 import sys
 import time
+import uuid
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-base = sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:8080'
+base = None
+
+
+def send(request):
+    if urlsplit(request.full_url).hostname in ('127.0.0.1', 'localhost', '::1'):
+        return build_opener(ProxyHandler({})).open(request, timeout=5)
+    return urlopen(request, timeout=5)
+
+
+def isolated_run():
+    global base
+    project = 'logistics-test-' + uuid.uuid4().hex
+    root = Path(__file__).resolve().parents[1]
+
+    def compose(*args, **kwargs):
+        return subprocess.run(
+            ['docker', 'compose', '-p', project, '-f', 'docker-compose.yaml', *args],
+            cwd=root, env=dict(os.environ, PORT='0'), check=True, **kwargs)
+
+    try:
+        compose('up', '-d', '--build')
+        address = compose('port', 'gateway', '8080', stdout=subprocess.PIPE, text=True)
+        base = 'http://' + address.stdout.strip()
+        main()
+    except Exception:
+        compose('logs', '--no-color')
+        raise
+    finally:
+        compose('down', '-v', '--rmi', 'local')
 
 
 def call(path, payload=None, method='GET', expected=200):
@@ -13,7 +46,7 @@ def call(path, payload=None, method='GET', expected=200):
     request = Request(base + path, data=body, method=method,
                       headers={'Content-Type': 'application/json'})
     try:
-        with urlopen(request, timeout=5) as response:
+        with send(request) as response:
             code, data = response.status, response.read()
     except HTTPError as error:
         code, data = error.code, error.read()
@@ -30,13 +63,13 @@ def main():
     while True:
         try:
             assert call('/api/health')['status'] == 'ok'
+            assert '<title>' in call('/').decode()
             break
-        except (AssertionError, URLError, TimeoutError):
+        except (AssertionError, URLError, TimeoutError, ConnectionError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(2)
 
-    assert '<title>' in call('/').decode()
     assert call('/api/products')[0]['name'] == 'Коробка S'
     print('PASS 01  gateway, web and database health')
     available = stock(1)
@@ -72,7 +105,7 @@ def main():
                           data=json.dumps({'product_id': 3, 'quantity': remaining}).encode(),
                           headers={'Content-Type': 'application/json'})
         try:
-            with urlopen(request, timeout=5) as response:
+            with send(request) as response:
                 return response.status
         except HTTPError as error:
             return error.code
@@ -84,4 +117,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 1:
+        isolated_run()
+    else:
+        base = sys.argv[1]
+        main()
