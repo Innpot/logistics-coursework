@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Логистика заказов</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f4;color:#172722;font:16px system-ui}main{max-width:960px;margin:auto;padding:44px 20px}h1{font-size:38px;margin:0 0 28px}h2{font-size:21px;margin:0 0 16px}section{background:white;border:1px solid #d7e2df;border-radius:12px;padding:20px;margin-bottom:16px;overflow:auto}form{display:flex;align-items:end;gap:12px;flex-wrap:wrap}label{display:grid;gap:6px}input,select,button{font:inherit;padding:8px;border:1px solid #839d94;border-radius:5px;background:white;color:inherit}button{cursor:pointer}button[type=submit]{background:#145c49;color:white}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid #e4ebe8}td button{margin:2px}#message{min-height:1.5em;color:#812820}small{color:#455c52}
+</style>
+<main>
+<h1>Логистика заказов</h1>
+<section><h2>Новый заказ</h2><form id="order-form">
+<label>Товар<select id="product" required></select></label>
+<label>Количество<input id="quantity" type="number" min="1" max="1000" value="1" required></label>
+<button type="submit">Зарезервировать</button>
+</form><p id="message" role="status"></p></section>
+<section><h2>Последние заказы</h2><table><thead><tr><th scope="col">№</th><th scope="col">Товар</th><th scope="col">Количество</th><th scope="col">Статус</th><th scope="col">Действия</th></tr></thead><tbody id="orders"></tbody></table></section>
+<section id="history-panel" hidden><h2 id="history-title">История</h2><ol id="history"></ol></section>
+<small id="release"></small>
+</main>
+<script>
+const statusLabels = {reserved:'Зарезервирован',packed:'Собран',shipped:'Передан в доставку',delivered:'Доставлен'};
+const element = id => document.getElementById(id);
+let selectedOrder;
+let refreshing = false;
+let refreshError = '';
+async function api(path, options) {
+  const response = await fetch('/api/' + path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Ошибка запроса');
+  return data;
+}
+async function showHistory(id) {
+  const rows = await api('orders/' + id + '/history');
+  if (selectedOrder !== id) return;
+  element('history-title').textContent = 'История заказа №' + id;
+  element('history').replaceChildren(...rows.map(row => {
+    const entry = document.createElement('li');
+    entry.textContent = statusLabels[row.status] + ' · ' + new Date(row.recorded_at).toLocaleString('ru-RU');
+    return entry;
+  }));
+  element('history-panel').hidden = false;
+}
+function action(label, callback) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = async () => {
+    button.disabled = true;
+    element('message').textContent = '';
+    try { await callback(); } catch (error) { element('message').textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+  return button;
+}
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [products, orders, health] = await Promise.all([api('products'), api('orders'), api('health')]);
+    const select = element('product');
+    const previous = select.value;
+    select.replaceChildren(...products.map(product =>
+      new Option(product.name + ' · доступно ' + product.stock, product.id)
+    ));
+    if (previous && products.some(product => String(product.id) === previous)) select.value = previous;
+    element('orders').replaceChildren(...orders.map(order => {
+      const row = document.createElement('tr');
+      for (const value of [order.id, order.name, order.quantity, statusLabels[order.status]]) row.insertCell().textContent = value;
+      const actions = row.insertCell();
+      const transition = {reserved:['Собран','pack'],packed:['В доставку','ship']}[order.status];
+      if (transition) actions.append(action(transition[0], async () => {
+        await api('orders/' + order.id + '/' + transition[1], {method:'POST'});
+        await refresh();
+      }));
+      actions.append(action('История', () => { selectedOrder = order.id; return showHistory(order.id); }));
+      return row;
+    }));
+    element('release').textContent = 'Версия сервиса ' + health.version;
+    if (selectedOrder) await showHistory(selectedOrder);
+    if (element('message').textContent === refreshError) element('message').textContent = '';
+    refreshError = '';
+  } catch (error) {
+    refreshError = error.message;
+    element('message').textContent = refreshError;
+  }
+  finally { refreshing = false; }
+}
+element('order-form').onsubmit = async event => {
+  event.preventDefault();
+  const submit = event.submitter;
+  submit.disabled = true;
+  element('message').textContent = '';
+  try {
+    const order = await api('orders', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({product_id:Number(element('product').value),quantity:Number(element('quantity').value)})});
+    selectedOrder = order.id;
+    await refresh();
+  } catch (error) { element('message').textContent = error.message; }
+  finally { submit.disabled = false; }
+};
+refresh();
+setInterval(refresh, 3000);
+</script>
+</html>

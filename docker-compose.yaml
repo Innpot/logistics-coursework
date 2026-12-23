@@ -1,0 +1,52 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: logistics
+      POSTGRES_USER: logistics
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-local-demo-db}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U logistics -d logistics"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  api:
+    build: ./app
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD:-local-demo-db}
+      WORKER_TOKEN: ${WORKER_TOKEN:-local-demo-worker}
+      RELEASE: ${RELEASE:-local}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [front, data, delivery]
+  worker:
+    build: ./app
+    command: ["python", "worker.py"]
+    environment:
+      WORKER_TOKEN: ${WORKER_TOKEN:-local-demo-worker}
+    restart: unless-stopped
+    networks: [delivery]
+  web:
+    build: ./web
+    restart: unless-stopped
+    networks: [front]
+  gateway:
+    build: ./gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    networks: [front]
+networks:
+  front:
+  data:
+    internal: true
+  delivery:
+    internal: true
+volumes:
+  pgdata:

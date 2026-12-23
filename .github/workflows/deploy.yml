@@ -1,0 +1,74 @@
+name: Logistics CI CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+      - run: python3 scripts/smoke.py
+      - if: always()
+        run: docker compose logs --no-color
+      - if: always()
+        run: docker compose down -v
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      prefix: ${{ steps.images.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}/logistics"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for component in app web gateway; do
+            image="$prefix-$component:$GITHUB_SHA"
+            docker build -t "$image" "$component"
+            docker push "$image"
+          done
+  deploy:
+    needs: publish
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: [self-hosted, linux, logistics-swarm]
+    concurrency:
+      group: logistics-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_PREFIX: ${{ needs.publish.outputs.prefix }}
+      RELEASE: ${{ github.sha }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -euo pipefail
+          export DOCKER_CONFIG
+          DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true; rmdir "$DOCKER_CONFIG" 2>/dev/null || true' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker stack deploy --with-registry-auth --detach=false -c stack.yaml logistics
+          docker stack services logistics
+          for attempt in {1..30}; do
+            if curl -fsS http://127.0.0.1:8081/api/health | python3 -c 'import json,os,sys; d=json.load(sys.stdin); sys.exit(d.get("version") != os.environ["RELEASE"])'; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
